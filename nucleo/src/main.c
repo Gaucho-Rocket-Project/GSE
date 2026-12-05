@@ -210,7 +210,7 @@ static void handle_ping(int sock, const struct sockaddr_in *source)
 	int sent;
 
 	LOG_INF("PING from allowed laptop %s:%u", CONFIG_NET_CONFIG_PEER_IPV4_ADDR,
-		ntohs(source->sin_port));
+		(unsigned int)ntohs(source->sin_port));
 	client_address = *source;
 	client_valid = true;
 	sent = udp_send(sock, pong, sizeof(pong) - 1u, source);
@@ -313,7 +313,7 @@ static void process_udp(int sock)
 		(void)net_addr_ntop(AF_INET, &source.sin_addr, source_ip,
 				    sizeof(source_ip));
 		LOG_WRN("Ignoring UDP from %s:%u; allowed laptop IP is %s",
-			 source_ip, ntohs(source.sin_port),
+			 source_ip, (unsigned int)ntohs(source.sin_port),
 			 CONFIG_NET_CONFIG_PEER_IPV4_ADDR);
 		return;
 	}
