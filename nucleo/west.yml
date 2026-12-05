@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# From this directory:
+#   west init -l .
+#   west update
+#   west zephyr-export
+#   west build -p always -b nucleo_h753zi .
+#   west flash
+
+manifest:
+  remotes:
+    - name: zephyr
+      url-base: https://github.com/zephyrproject-rtos
+
+  projects:
+    - name: zephyr
+      url: https://github.com/zephyrproject-rtos/zephyr.git
+      revision: v4.1.0
+      import: true
+
+  self:
+    path: .

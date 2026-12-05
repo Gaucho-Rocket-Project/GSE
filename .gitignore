@@ -1,2 +1,15 @@
 # Captured telemetry may be large or contain sensitive flight data.
 /data/*.csv
+
+# Local Zephyr west workspace (created from nucleo/west.yml).
+/.west/
+/zephyr/
+/modules/
+/bootloader/
+/tools/
+
+# Native controller build output.
+/build/
+
+# Python bytecode.
+__pycache__/

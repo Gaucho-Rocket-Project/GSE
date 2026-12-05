@@ -1,24 +1,33 @@
-# GSE ESP-NOW ground / vehicle link
+# GSE actuator control links
 
-Two ESP32 Arduino sketches and a Qt desktop controller operate FILL, SRV and IGN
-and relay vehicle telemetry to the ground computer:
+The Qt desktop controller and actuator firmware operate FILL, SRV and IGN and
+relay vehicle telemetry to the ground computer. Two alternative links are
+supported:
 
-```
+```text
 telemetry source -- UART2 --> vehicle ESP32 <-- ESP-NOW --> ground ESP32 <-- USB --> desktop
                            GPIO16 RX / 17 TX              GPIO18 / 5 / 32 outputs on vehicle
+
+telemetry source -- UART2 --> Nucleo-H753ZI <-- Ethernet/UDP --> laptop
+                           PD6 RX / PD5 TX    PA8 / PB1 / PB2 outputs
 ```
 
-- [`vehicle/vehicle.ino`](vehicle/vehicle.ino): actuator and UART telemetry input (formerly receiver).
+- [`vehicle/vehicle.ino`](vehicle/vehicle.ino): ESP32 actuator and telemetry input (formerly receiver).
 - [`ground/ground.ino`](ground/ground.ino): ESP-NOW / USB serial bridge (formerly sender).
-- [`controller/`](controller/README.md): desktop app and tests.
+- [`nucleo/`](nucleo/README.md): Zephyr C firmware for direct Ethernet control of the Nucleo-H753ZI.
+- [`controller/`](controller/README.md): desktop app and tests; select USB serial or Ethernet.
+
+The Nucleo path is not an Arduino sketch. It uses the same commands, ACKs,
+interlocks, TEST/LIVE behavior and telemetry storage as the ESP32 path.
 
 **Safety:** These are starting points, not flight-qualified controls. Do not
-rely on software, MAC filtering, CRC, or ESP-NOW as a safety interlock. Use a
-physical arming switch, series ignition interlock and GPIO32 pulldown. Test with
-the igniter disconnected and servo horns detached. The desktop displays
-optimistic commanded state, not verified output position; rejected or lost
-commands can leave it out of sync with the vehicle. A successful serial write
-or radio send is not proof of actuation. Verify behavior on hardware before use.
+rely on software, MAC/IP filtering, CRC, ESP-NOW, or UDP as a safety interlock.
+Use a physical arming switch, series ignition interlock and an output pulldown
+appropriate to your driver. Test with the igniter disconnected and servo horns
+detached. The desktop displays optimistic commanded state, not verified output
+position; rejected or lost commands can leave it out of sync with the vehicle.
+A successful serial write, radio send, or UDP write is not proof of actuation.
+Verify behavior on hardware before use.
 
 ## Setup and wiring
 
@@ -70,6 +79,13 @@ is gitignored, and write errors are shown in the link log. For a frozen binary,
 `data` is relative to the launch working directory; set `GSE_DATA_DIR` to an
 absolute writable directory to override it. Ground ESP32 itself has no storage;
 the desktop must be connected and running to capture data.
+
+For Nucleo build/flash steps, provisional pin assignments, network defaults,
+and the hardware validation checklist, see [nucleo/README.md](nucleo/README.md).
+The Nucleo's USART3 virtual COM port is for firmware logs; telemetry enters on
+USART2 and is relayed over Ethernet. The ESP32 and Nucleo paths are selected
+in the desktop Link dropdown and are not intended to drive the same outputs
+simultaneously.
 
 ## Controls and interlocks
 

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Native Qt controller for the two-ESP32 ESP-NOW servo / ignition link.
+"""Native Qt controller for the GSE servo / ignition links.
 
-The binary talks to the ground ESP32 over USB serial. The firmware owns the
-firmware-side interlocks; this application adds the operator-facing TEST and
-LIVE modes, countdowns and disabled (greyed-out) buttons.
+The same UI supports the original USB -> ground ESP32 -> ESP-NOW -> vehicle
+ESP32 path and a direct Ethernet/UDP -> Nucleo-H753ZI path. The actuator
+firmware owns the firmware-side interlocks; this application adds the
+operator-facing TEST and LIVE modes, countdowns and disabled buttons.
 
 Live-mode policy:
   * FILL timeout notifies but leaves FILL OPEN; operator closes early or
@@ -29,6 +30,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
@@ -41,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from telemetry import TelemetryLog, parse_telemetry
 from live_state import ARMED, ARMING, FILL_TIME_UP, IGN_ARMED, OFF, ON, REJECT, LiveState
+from ethernet_link import EthernetLink
 
 BAUD = 115200
 
@@ -57,6 +60,7 @@ class MainWindow(QWidget):
         super().__init__()
         self.state = LiveState()
         self.mode = "TEST"
+        self.interface = "serial"
         self.rx_buffer = ""
         # Frozen builds write to the launch working directory; source builds to
         # the repository root. Override for packaged deployments as needed.
@@ -68,6 +72,10 @@ class MainWindow(QWidget):
         self.serial.readyRead.connect(self.on_ready_read)
         self.serial.errorOccurred.connect(self.on_serial_error)
 
+        self.ethernet = EthernetLink(self)
+        self.ethernet.line_received.connect(self.parse_line)
+        self.ethernet.error_occurred.connect(self.on_ethernet_error)
+
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.on_tick)
@@ -75,11 +83,12 @@ class MainWindow(QWidget):
 
         self.build_ui()
         self.refresh_ports()
+        self.update_interface_visibility()
         self.update_view()
 
     # ------------------------------------------------------------------- UI
     def build_ui(self) -> None:
-        self.setWindowTitle("Rocket Ground Controller - ESP-NOW")
+        self.setWindowTitle("Rocket Ground Controller - GSE Link")
         self.setMinimumWidth(720)
         self.setStyleSheet(
             """
@@ -100,11 +109,11 @@ class MainWindow(QWidget):
 
         root = QVBoxLayout(self)
 
-        header = QLabel("GSE  /  GROUND CONTROL                                      ESP-NOW   •   OPERATIONS")
+        header = QLabel("GSE  /  GROUND CONTROL                                      SERIAL + ETHERNET   •   OPERATIONS")
         header.setStyleSheet("background: #da7819; color: #080b0e; font-weight: bold; padding: 7px;")
         root.addWidget(header)
 
-        # Top: mode + serial link.
+        # Top: mode + selectable serial/Ethernet link.
         top = QHBoxLayout()
         top.addWidget(QLabel("Mode"))
         self.mode_combo = QComboBox()
@@ -112,9 +121,17 @@ class MainWindow(QWidget):
         self.mode_combo.currentIndexChanged.connect(self.on_mode_changed)
         top.addWidget(self.mode_combo)
 
-        top.addWidget(QLabel("Port"))
+        top.addWidget(QLabel("Link"))
+        self.link_combo = QComboBox()
+        self.link_combo.addItem("USB serial / ESP-NOW", "serial")
+        self.link_combo.addItem("Ethernet / Nucleo H753ZI", "ethernet")
+        self.link_combo.currentIndexChanged.connect(self.on_link_changed)
+        top.addWidget(self.link_combo)
+
+        self.port_label = QLabel("Port")
         self.port_combo = QComboBox()
         self.port_combo.setMinimumWidth(180)
+        top.addWidget(self.port_label)
         top.addWidget(self.port_combo)
 
         self.refresh_button = QPushButton("Refresh")
@@ -122,13 +139,34 @@ class MainWindow(QWidget):
         top.addWidget(self.refresh_button)
 
         self.connect_button = QPushButton("Connect")
-        self.connect_button.clicked.connect(self.toggle_serial)
+        self.connect_button.clicked.connect(self.toggle_link)
         top.addWidget(self.connect_button)
 
         self.status_label = QLabel("Disconnected")
         self.status_label.setMinimumWidth(220)
         top.addWidget(self.status_label)
         root.addLayout(top)
+
+        self.ethernet_panel = QWidget()
+        network = QHBoxLayout(self.ethernet_panel)
+        network.setContentsMargins(0, 0, 0, 0)
+        network.addWidget(QLabel("Nucleo IP"))
+        self.nucleo_ip_edit = QLineEdit("192.168.50.11")
+        self.nucleo_ip_edit.setMaximumWidth(150)
+        network.addWidget(self.nucleo_ip_edit)
+        network.addWidget(QLabel("UDP port"))
+        self.nucleo_port_spin = QSpinBox()
+        self.nucleo_port_spin.setRange(1, 65535)
+        self.nucleo_port_spin.setValue(4242)
+        network.addWidget(self.nucleo_port_spin)
+        network.addWidget(QLabel("Laptop port"))
+        self.local_port_spin = QSpinBox()
+        self.local_port_spin.setRange(0, 65535)
+        self.local_port_spin.setValue(55000)
+        network.addWidget(self.local_port_spin)
+        network.addStretch()
+        self.ethernet_panel.hide()
+        root.addWidget(self.ethernet_panel)
 
         # Countdowns.
         timers = QGroupBox("Countdowns")
@@ -235,7 +273,8 @@ class MainWindow(QWidget):
         self.btn_all_off.setObjectName("danger")
         self.btn_all_off.clicked.connect(self.all_off_clicked)
 
-        grid.addWidget(QLabel("FILL  servo0 / GPIO18"), 0, 0)
+        self.fill_output_label = QLabel("FILL  servo0 / GPIO18")
+        grid.addWidget(self.fill_output_label, 0, 0)
         grid.addWidget(self.btn_fill_on, 1, 0)
         grid.addWidget(self.btn_fill_close, 1, 1)
         grid.addWidget(self.btn_fill_extend, 1, 2)
@@ -251,7 +290,8 @@ class MainWindow(QWidget):
         grid.addWidget(self.btn_both_pulse, 5, 1)
         grid.addWidget(self.btn_both_off, 5, 2)
 
-        grid.addWidget(QLabel("IGN  GPIO32 active-high"), 6, 0)
+        self.ign_output_label = QLabel("IGN  GPIO32 active-high")
+        grid.addWidget(self.ign_output_label, 6, 0)
         self.ign_gate_label = QLabel()
         grid.addWidget(self.ign_gate_label, 6, 1, 1, 2)
         grid.addWidget(self.btn_ign_pulse, 7, 0)
@@ -285,13 +325,13 @@ class MainWindow(QWidget):
         root.addWidget(QLabel("Link log"))
         root.addWidget(self.log_view)
 
-        self.log("TEST mode selected. Connect to the ground ESP32.")
+        self.log("TEST mode selected. Choose a serial or Ethernet link.")
 
     def toggle_telemetry(self, visible: bool) -> None:
         self.telemetry_panel.setVisible(visible)
         self.telemetry_toggle.setText("TELEMETRY  ▴  /  HIDE" if visible else "TELEMETRY  ▾  /  SHOW")
 
-    # --------------------------------------------------------------- serial
+    # ---------------------------------------------------------- link transports
     def refresh_ports(self) -> None:
         current = self.port_combo.currentData()
         self.port_combo.clear()
@@ -302,33 +342,122 @@ class MainWindow(QWidget):
             if index >= 0:
                 self.port_combo.setCurrentIndex(index)
 
-    def toggle_serial(self) -> None:
-        if self.serial.isOpen():
+    def is_connected(self) -> bool:
+        if self.interface == "ethernet":
+            return self.ethernet.is_open()
+        return self.serial.isOpen()
+
+    def open_active_link(self) -> tuple[bool, str]:
+        """Connect the selected interface without changing global link state."""
+        if self.interface == "ethernet":
+            return self.ethernet.open(
+                self.nucleo_ip_edit.text().strip(),
+                self.nucleo_port_spin.value(),
+                self.local_port_spin.value(),
+            )
+        port = self.port_combo.currentData()
+        if not port:
+            return False, "No serial port selected - click Refresh"
+        self.serial.setPortName(port)
+        if not self.serial.open(QIODevice.ReadWrite):
+            return False, f"Could not open {port}: {self.serial.errorString()}"
+        return True, ""
+
+    def close_active_link(self) -> None:
+        if self.interface == "ethernet":
+            self.ethernet.close()
+        elif self.serial.isOpen():
             self.serial.close()
-            self.log("Serial port closed")
-            self.flash_status("Disconnected", "#95a5a6")
+
+    def on_link_changed(self, _index=None) -> None:
+        selected = self.link_combo.currentData()
+        if selected == self.interface:
+            return
+        # Fail safe: request ALL OFF and give the active transport time to
+        # flush it before switching interfaces or dropping the socket.
+        if self.is_connected():
+            self.send("ALL_OFF")
+            if self.interface == "ethernet":
+                self.ethernet.flush()
+            else:
+                self.serial.waitForBytesWritten(100)
+        self.close_active_link()
+        self.rx_buffer = ""
+        self.interface = selected
+        self.log(f"Link interface: {self.link_combo.currentText()}")
+        self.flash_status("Disconnected", "#95a5a6")
+        self.update_interface_visibility()
+        self.update_view()
+
+    def update_interface_visibility(self) -> None:
+        ethernet = self.interface == "ethernet"
+        self.port_label.setVisible(not ethernet)
+        self.port_combo.setVisible(not ethernet)
+        self.refresh_button.setVisible(not ethernet)
+        self.ethernet_panel.setVisible(ethernet)
+        for widget in (
+            self.nucleo_ip_edit,
+            self.nucleo_port_spin,
+            self.local_port_spin,
+        ):
+            widget.setEnabled(not self.is_connected())
+        if ethernet:
+            self.fill_output_label.setText("FILL  servo0 / PA8 (TIM1 CH1)")
+            self.srv_label.setText("SRV  servo1 / PB1 (TIM3 CH4)")
+            self.ign_output_label.setText("IGN  PB2 active-high")
+            self.ign_note_label.setText("IGN (PB2)")
         else:
-            port = self.port_combo.currentData()
-            if not port:
-                self.log("No serial port selected - click Refresh")
-                return
-            self.serial.setPortName(port)
-            if not self.serial.open(QIODevice.ReadWrite):
-                self.log(f"Could not open {port}: {self.serial.errorString()}")
-                return
-            self.log(f"Connected {port} @ {BAUD}")
-            self.flash_status("Connected", "#2ecc71")
+            self.fill_output_label.setText("FILL  servo0 / GPIO18")
+            self.srv_label.setText("SRV  servo1 / GPIO5")
+            self.ign_output_label.setText("IGN  GPIO32 active-high")
+            self.ign_note_label.setText("IGN (GPIO32)")
+
+    def toggle_link(self) -> None:
+        if self.is_connected():
+            self.send("ALL_OFF")
+            if self.interface == "ethernet":
+                self.ethernet.flush()
+            else:
+                self.serial.waitForBytesWritten(100)
+            self.close_active_link()
+            self.log(f"{self.interface} link closed")
+            self.flash_status("Disconnected", "#95a5a6")
+            self.update_interface_visibility()
+            self.update_view()
+            return
+
+        ok, error = self.open_active_link()
+        if not ok:
+            self.log(f"Could not open {self.interface} link: {error}")
+            self.flash_status("LINK ERROR", "#e74c3c")
+            return
+        if self.interface == "ethernet":
+            self.log(
+                f"Ethernet bound on laptop UDP {self.local_port_spin.value()} -> "
+                f"{self.nucleo_ip_edit.text().strip()}:{self.nucleo_port_spin.value()}"
+            )
+        else:
+            self.log(f"Connected {self.serial.portName()} @ {BAUD}")
             self.send("PING")
+        self.flash_status("Connected", "#2ecc71")
+        self.update_interface_visibility()
         self.update_view()
 
     def send(self, command: str) -> bool:
-        if not self.serial.isOpen():
+        if not self.is_connected():
             self.log(f"NO LINK - {command} NOT SENT")
             self.flash_status("NO LINK - command not sent", "#e67e22")
             return False
         if command in ("1", "2", "3", "SV0_ON", "SV1_ON", "IGN_ON"):
             command = f"{command}:{self.fill_target.value()},{self.srv_target.value()}"
-        self.serial.write((command + "\n").encode("ascii"))
+        if self.interface == "ethernet":
+            ok, error = self.ethernet.send_line(command)
+            if not ok:
+                self.log(f"ETHERNET TX ERROR - {error}")
+                self.flash_status("ETHERNET TX ERROR", "#e74c3c")
+                return False
+        else:
+            self.serial.write((command + "\n").encode("ascii"))
         self.log(f"TX  {command}")
         return True
 
@@ -337,6 +466,10 @@ class MainWindow(QWidget):
         while "\n" in self.rx_buffer:
             line, self.rx_buffer = self.rx_buffer.split("\n", 1)
             self.parse_line(line.rstrip("\r"))
+
+    def on_ethernet_error(self, message: str) -> None:
+        self.log(f"Ethernet error: {message}")
+        self.flash_status("ETHERNET ERROR", "#e74c3c")
 
     def parse_line(self, line: str) -> None:
         if not line:
@@ -456,7 +589,7 @@ class MainWindow(QWidget):
 
     def fill_extend_clicked(self) -> None:
         if self.mode == "LIVE" and self.state.fill_extend():
-            self.log("FILL close deadline extended (no radio command needed)")
+            self.log("FILL close deadline extended (no link command needed)")
         self.flush_state_events()
 
     def srv_on_clicked(self) -> None:
@@ -517,7 +650,7 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------- rendering
     def update_view(self) -> None:
-        connected = self.serial.isOpen()
+        connected = self.is_connected()
         live = self.mode == "LIVE"
         state = self.state
 
@@ -573,6 +706,16 @@ class MainWindow(QWidget):
         self.btn_ign_on.setEnabled(connected and (state.can_ign_on if live else False))
         self.btn_ign_off.setEnabled(connected and (state.can_ign_off if live else True))
         self.btn_all_off.setEnabled(True)
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt callback name
+        if self.is_connected():
+            self.send("ALL_OFF")
+            if self.interface == "ethernet":
+                self.ethernet.flush()
+            else:
+                self.serial.waitForBytesWritten(100)
+        self.close_active_link()
+        super().closeEvent(event)
 
 
 def main() -> int:

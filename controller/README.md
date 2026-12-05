@@ -1,8 +1,15 @@
 # Ground controller desktop app
 
-The Qt application talks over USB to `../ground/ground.ino`, which bridges to
-`../vehicle/vehicle.ino`. Reflash both boards together. See the [root
-README](../README.md) for wiring, safety, UART framing, and telemetry details.
+The Qt application supports two links selected in the **Link** dropdown:
+
+- **USB serial / ESP-NOW**: USB to `../ground/ground.ino`, which bridges to
+  `../vehicle/vehicle.ino`. Reflash both ESP32 boards together.
+- **Ethernet / Nucleo H753ZI**: direct UDP to the Zephyr firmware in
+  `../nucleo/`, with FILL/SRV/IGN driven by the Nucleo.
+
+See the [root README](../README.md) for safety and telemetry details and the
+[Nucleo README](../nucleo/README.md) for build, flashing, wiring, and network
+setup. Do not run both links against the same outputs.
 
 ## Run / build
 
@@ -17,14 +24,24 @@ python -m unittest discover -s tests -v
 A desktop environment with Qt and OpenGL libraries is required. Build scripts
 `build_linux.sh`, `build_windows.ps1`, and `build_macos_arm.sh` use PyInstaller;
 build on the target OS. The executable writes telemetry under the launch
-working directory unless `GSE_DATA_DIR` is set.
+working directory unless `GSE_DATA_DIR` is set. The loopback UDP tests and UI
+tests skip automatically if Qt or its native libraries are unavailable; the
+protocol, LIVE-state, and telemetry tests still run.
 
 ## Operation
 
-1. Connect ground over USB, refresh ports, select it and connect. `PING` / `PONG`
-   checks the USB bridge, not the vehicle radio or output state.
+1. For ESP-NOW, connect ground over USB, refresh ports, select it and connect.
+   `PING` / `PONG` checks the USB bridge, not the vehicle radio or output state.
+   For Nucleo, select **Ethernet / Nucleo H753ZI**, verify the Nucleo IP
+   (`192.168.50.11`), Nucleo UDP port (`4242`), and laptop UDP port (`55000`),
+   then connect. Configure the laptop adapter as described in the Nucleo
+   README. Ethernet `PONG` confirms the laptop-to-Nucleo UDP path; command ACKs
+   appear in the link log.
 2. Open the **TELEMETRY** panel to see recent records live; closing it does not
    stop recording. CSV is appended in `data/telemetry.csv`; see root README.
+   Disconnecting or closing the controller requests ALL OFF first and gives
+   Ethernet up to three same-token attempts before closing the socket; this is a
+   best-effort command, not a hardware safety guarantee.
 3. Set FILL and SRV open targets in microseconds (500–2500). These values are
    sent with the next actuation, including SRV opening on ignition. Set and
    verify endpoints with horns detached.
@@ -40,5 +57,8 @@ working directory unless `GSE_DATA_DIR` is set.
 
 The desktop's states and countdowns are optimistic; they are not a hardware
 readback. Rejections appear in the log but do not automatically reconcile the
-local state, and ACKs may be lost. Never infer safe hardware state from this UI.
-Use physical interlocks, test without an igniter, and verify on actual hardware.
+local state, and ACKs may be lost. Ethernet commands are retransmitted three
+times with the same token to tolerate UDP loss; duplicate filtering prevents a
+retry from re-running a TEST pulse. Never infer safe hardware state from this
+UI. Use physical interlocks, test without an igniter, and verify on actual
+hardware.

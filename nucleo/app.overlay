@@ -1,0 +1,49 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/ {
+	aliases {
+		ignition-gpio = &ignition_output;
+		telemetry-uart = &usart2;
+		fill-servo-pwm = &pwm1;
+		srv-servo-pwm = &pwm3;
+	};
+
+
+	ignition_output: ignition-output {
+		compatible = "gpio-leds";
+		ignition_gpio: ignition_gpio {
+			gpios = <&gpiob 2 GPIO_ACTIVE_HIGH>;
+			label = "Ignition active-high output";
+		};
+	};
+};
+
+/* FILL servo PWM: PA8 / TIM1 CH1. */
+&timers1 {
+	status = "okay";
+
+	pwm1: pwm {
+		pinctrl-0 = <&tim1_ch1_pa8>;
+		pinctrl-names = "default";
+		status = "okay";
+	};
+};
+
+/* SRV servo PWM: PB1 / TIM3 CH4. */
+&timers3 {
+	status = "okay";
+
+	pwm3: pwm {
+		pinctrl-0 = <&tim3_ch4_pb1>;
+		pinctrl-names = "default";
+		status = "okay";
+	};
+};
+
+/* Telemetry input: USART2 PD6 RX / PD5 TX, 3.3 V TTL. */
+&usart2 {
+	pinctrl-0 = <&usart2_rx_pd6 &usart2_tx_pd5>;
+	pinctrl-names = "default";
+	current-speed = <115200>;
+	status = "okay";
+};

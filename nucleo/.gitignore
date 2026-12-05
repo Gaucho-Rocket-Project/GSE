@@ -1,0 +1,7 @@
+.west/
+zephyr/
+modules/
+bootloader/
+tools/
+build/
+__pycache__/
