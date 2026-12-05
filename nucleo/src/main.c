@@ -5,7 +5,7 @@
 /*
  * Direct Ethernet actuator firmware for the STM32H753ZI Nucleo-144.
  *
- * Laptop --UDP/IPv4--> Nucleo RJ45
+ * Laptop --TCP/IPv4--> Nucleo RJ45
  *   FILL servo signal: PA8 / TIM1 CH1
  *   SRV  servo signal: PB1 / TIM3 CH4
  *   IGN output:        PB2, active HIGH
@@ -42,7 +42,7 @@ LOG_MODULE_REGISTER(gse_nucleo, LOG_LEVEL_INF);
 #define FILL_PWM_CHANNEL 1u
 #define SRV_PWM_CHANNEL 4u
 #define TELEMETRY_BAUD 115200u
-#define UDP_BUFFER_SIZE GSE_TELEMETRY_WIRE_SIZE
+#define TCP_RX_BUFFER_SIZE 512u
 #define NETWORK_CHECK_INTERVAL_MS 500
 
 static const struct device *const fill_pwm = DEVICE_DT_GET(DT_ALIAS(fill_servo_pwm));
@@ -60,7 +60,8 @@ static bool outputs_ready;
 static bool output_fault;
 static struct in_addr allowed_client;
 static bool client_valid;
-static struct sockaddr_in client_address;
+static uint8_t tcp_rx_buffer[TCP_RX_BUFFER_SIZE];
+static size_t tcp_rx_length;
 
 static char telemetry_line[GSE_TELEMETRY_MAX + 1];
 static char telemetry_latest[GSE_TELEMETRY_MAX + 1];
@@ -170,12 +171,26 @@ static void apply_outputs(void)
 	applied_outputs = outputs;
 }
 
-static int udp_send(int sock, const void *data, size_t length,
-		    const struct sockaddr_in *destination)
+static int tcp_send_all(int sock, const void *data, size_t length)
 {
-	return zsock_sendto(sock, data, length, 0,
-			    (const struct sockaddr *)destination,
-			    sizeof(*destination));
+	const uint8_t *cursor = data;
+	size_t sent = 0u;
+
+	while (sent < length) {
+		int ret = zsock_send(sock, cursor + sent, length - sent, 0);
+
+		if (ret < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			return ret;
+		}
+		if (ret == 0) {
+			return -EPIPE;
+		}
+		sent += (size_t)ret;
+	}
+	return (int)sent;
 }
 
 static bool network_has_ipv4(struct net_if *iface, char address[40])
@@ -204,34 +219,27 @@ static bool network_has_ipv4(struct net_if *iface, char address[40])
 	return ready;
 }
 
-static void handle_ping(int sock, const struct sockaddr_in *source)
+static void handle_ping(int client_sock)
 {
 	static const char pong[] = "PONG\n";
 	int sent;
 
-	LOG_INF("PING from allowed laptop %s:%u", CONFIG_NET_CONFIG_PEER_IPV4_ADDR,
-		(unsigned int)ntohs(source->sin_port));
-	client_address = *source;
+	LOG_INF("PING received from allowed TCP client");
 	client_valid = true;
-	sent = udp_send(sock, pong, sizeof(pong) - 1u, source);
+	sent = tcp_send_all(client_sock, pong, sizeof(pong) - 1u);
 	if (sent != (int)(sizeof(pong) - 1u)) {
 		LOG_ERR("PONG send failed: %d", sent);
 	}
 }
 
-static void handle_command(int sock, const uint8_t *data, size_t length,
-			   const struct sockaddr_in *source, uint32_t now_ms)
+static void handle_command(int client_sock, const uint8_t *data, size_t length,
+			   uint32_t now_ms)
 {
 	gse_command_packet_t packet;
 	bool accepted;
 
 	if (!gse_command_decode(data, length, &packet)) {
 		return;
-	}
-
-	if (output_fault) {
-		client_address = *source;
-		client_valid = true;
 	}
 
 	if (gse_token_already_seen(seen_tokens, packet.token)) {
@@ -252,8 +260,9 @@ static void handle_command(int sock, const uint8_t *data, size_t length,
 		}
 		ack.accepted = was_accepted ? 1u : 0u;
 		uint8_t ack_data[GSE_ACK_WIRE_SIZE];
-		if (gse_ack_encode(&ack, ack_data)) {
-			(void)udp_send(sock, ack_data, sizeof(ack_data), source);
+		if (gse_ack_encode(&ack, ack_data) &&
+		    tcp_send_all(client_sock, ack_data, sizeof(ack_data)) < 0) {
+			LOG_WRN("Could not send cached command ACK");
 		}
 		return;
 	}
@@ -262,10 +271,6 @@ static void handle_command(int sock, const uint8_t *data, size_t length,
 	} else {
 		accepted = gse_control_handle(&control, &packet, now_ms);
 		apply_outputs();
-		if (accepted) {
-			client_address = *source;
-			client_valid = true;
-		}
 	}
 
 	gse_token_remember(seen_tokens, packet.token, accepted);
@@ -277,56 +282,147 @@ static void handle_command(int sock, const uint8_t *data, size_t length,
 		.accepted = accepted ? 1u : 0u,
 	};
 	uint8_t ack_data[GSE_ACK_WIRE_SIZE];
-	if (gse_ack_encode(&ack, ack_data)) {
-		(void)udp_send(sock, ack_data, sizeof(ack_data), source);
+	if (gse_ack_encode(&ack, ack_data) &&
+	    tcp_send_all(client_sock, ack_data, sizeof(ack_data)) < 0) {
+		LOG_WRN("Could not send command ACK");
 	}
 }
 
-static void process_udp(int sock)
+static void consume_tcp_frames(int client_sock, uint32_t now_ms)
+{
+	static const uint8_t command_magic[] = { 'R', 'C', 'K', '1' };
+
+	while (tcp_rx_length > 0u) {
+		if (tcp_rx_length >= 4u &&
+		    memcmp(tcp_rx_buffer, "PING", 4u) == 0) {
+			size_t line_length = 0u;
+
+			while (line_length < tcp_rx_length &&
+			       tcp_rx_buffer[line_length] != '\n') {
+				line_length++;
+			}
+			if (line_length == tcp_rx_length) {
+				if (tcp_rx_length <= 5u) {
+					return;
+				}
+			} else {
+				if (line_length == 4u ||
+				    (line_length == 5u && tcp_rx_buffer[4] == '\r')) {
+					handle_ping(client_sock);
+				}
+				line_length++;
+				memmove(tcp_rx_buffer, tcp_rx_buffer + line_length,
+					tcp_rx_length - line_length);
+				tcp_rx_length -= line_length;
+				continue;
+			}
+		}
+
+		if (tcp_rx_length >= sizeof(command_magic) &&
+		    memcmp(tcp_rx_buffer, command_magic, sizeof(command_magic)) == 0) {
+			if (tcp_rx_length < GSE_COMMAND_WIRE_SIZE) {
+				return;
+			}
+			handle_command(client_sock, tcp_rx_buffer,
+				       GSE_COMMAND_WIRE_SIZE, now_ms);
+			memmove(tcp_rx_buffer,
+				tcp_rx_buffer + GSE_COMMAND_WIRE_SIZE,
+				tcp_rx_length - GSE_COMMAND_WIRE_SIZE);
+			tcp_rx_length -= GSE_COMMAND_WIRE_SIZE;
+			continue;
+		}
+
+		/* Retain incomplete magic prefixes across recv() calls. */
+		if (tcp_rx_length < sizeof(command_magic) &&
+		    (memcmp(tcp_rx_buffer, "PING", tcp_rx_length) == 0 ||
+		     memcmp(tcp_rx_buffer, command_magic, tcp_rx_length) == 0)) {
+			return;
+		}
+		memmove(tcp_rx_buffer, tcp_rx_buffer + 1u, tcp_rx_length - 1u);
+		tcp_rx_length--;
+	}
+}
+
+static void close_tcp_client(int *client_sock)
+{
+	if (*client_sock >= 0) {
+		zsock_close(*client_sock);
+		*client_sock = -1;
+	}
+	tcp_rx_length = 0u;
+	client_valid = false;
+	LOG_INF("TCP client disconnected");
+}
+
+static void process_tcp(int listen_sock, int *client_sock)
 {
 	zsock_fd_set read_fds;
 	struct zsock_timeval timeout = {
 		.tv_sec = 0,
 		.tv_usec = 10000,
 	};
-	uint8_t data[UDP_BUFFER_SIZE];
-	struct sockaddr_in source;
-	socklen_t source_length = sizeof(source);
+	int watched_sock = *client_sock >= 0 ? *client_sock : listen_sock;
 	int ready;
-	int length;
 
 	ZSOCK_FD_ZERO(&read_fds);
-	ZSOCK_FD_SET(sock, &read_fds);
-	ready = zsock_select(sock + 1, &read_fds, NULL, NULL, &timeout);
+	ZSOCK_FD_SET(watched_sock, &read_fds);
+	ready = zsock_select(watched_sock + 1, &read_fds, NULL, NULL, &timeout);
 	if (ready <= 0) {
 		return;
 	}
 
-	length = zsock_recvfrom(sock, data, sizeof(data), 0,
-				(struct sockaddr *)&source, &source_length);
-	if (length <= 0 || source_length != sizeof(source)) {
+	if (*client_sock < 0) {
+		struct sockaddr_in source;
+		socklen_t source_length = sizeof(source);
+		int accepted = zsock_accept(listen_sock,
+					    (struct sockaddr *)&source,
+					    &source_length);
+
+		if (accepted < 0) {
+			LOG_WRN("TCP accept failed: %d", errno);
+			return;
+		}
+		if (source_length != sizeof(source) ||
+		    source.sin_addr.s_addr != allowed_client.s_addr) {
+			char source_ip[40] = "unknown";
+
+			if (source_length == sizeof(source)) {
+				(void)net_addr_ntop(AF_INET, &source.sin_addr, source_ip,
+						    sizeof(source_ip));
+			}
+			LOG_WRN("Rejecting TCP client %s; allowed IP is %s",
+				source_ip, CONFIG_NET_CONFIG_PEER_IPV4_ADDR);
+			zsock_close(accepted);
+			return;
+		}
+		*client_sock = accepted;
+		tcp_rx_length = 0u;
+		client_valid = false;
+		LOG_INF("TCP client connected from allowed laptop");
 		return;
 	}
-	if (source.sin_addr.s_addr != allowed_client.s_addr) {
-		char source_ip[40] = "unknown";
 
-		(void)net_addr_ntop(AF_INET, &source.sin_addr, source_ip,
-				    sizeof(source_ip));
-		LOG_WRN("Ignoring UDP from %s:%u; allowed laptop IP is %s",
-			 source_ip, (unsigned int)ntohs(source.sin_port),
-			 CONFIG_NET_CONFIG_PEER_IPV4_ADDR);
+	uint8_t incoming[128];
+	int length = zsock_recv(*client_sock, incoming, sizeof(incoming), 0);
+
+	if (length <= 0) {
+		if (length < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+				   errno == EINTR)) {
+			return;
+		}
+		close_tcp_client(client_sock);
 		return;
 	}
-
-	if ((length == 4 && memcmp(data, "PING", 4) == 0) ||
-	    (length == 5 && memcmp(data, "PING\n", 5) == 0) ||
-	    (length == 6 && memcmp(data, "PING\r\n", 6) == 0)) {
-		handle_ping(sock, &source);
-		return;
+	if ((size_t)length > sizeof(tcp_rx_buffer) - tcp_rx_length) {
+		LOG_WRN("TCP receive buffer overflow; resetting stream parser");
+		tcp_rx_length = 0u;
+		if ((size_t)length > sizeof(tcp_rx_buffer)) {
+			return;
+		}
 	}
-
-	handle_command(sock, data, (size_t)length, &source,
-		       (uint32_t)k_uptime_get());
+	memcpy(tcp_rx_buffer + tcp_rx_length, incoming, (size_t)length);
+	tcp_rx_length += (size_t)length;
+	consume_tcp_frames(*client_sock, (uint32_t)k_uptime_get());
 }
 
 static void poll_telemetry_uart(void)
@@ -357,12 +453,12 @@ static void poll_telemetry_uart(void)
 	}
 }
 
-static void maybe_send_telemetry(int sock, uint32_t now_ms)
+static void maybe_send_telemetry(int client_sock, uint32_t now_ms)
 {
 	gse_telemetry_packet_t packet;
 	uint8_t data[GSE_TELEMETRY_WIRE_SIZE];
 
-	if (!telemetry_pending || !client_valid ||
+	if (!telemetry_pending || !client_valid || client_sock < 0 ||
 	    (uint32_t)(now_ms - last_telemetry_send_ms) <
 		    CONFIG_GSE_TELEMETRY_INTERVAL_MS) {
 		return;
@@ -376,7 +472,7 @@ static void maybe_send_telemetry(int sock, uint32_t now_ms)
 	if (!gse_telemetry_encode(&packet, data)) {
 		return;
 	}
-	if (udp_send(sock, data, sizeof(data), &client_address) ==
+	if (tcp_send_all(client_sock, data, sizeof(data)) ==
 	    (int)sizeof(data)) {
 		telemetry_pending = false;
 	}
@@ -387,13 +483,15 @@ int main(void)
 {
 	struct sockaddr_in local_address = {
 		.sin_family = AF_INET,
-		.sin_port = htons(CONFIG_GSE_UDP_PORT),
+		.sin_port = htons(CONFIG_GSE_TCP_PORT),
 		.sin_addr.s_addr = htonl(INADDR_ANY),
 	};
 	bool network_ready = false;
 	uint32_t last_network_check = 0u;
 	uint32_t last_network_warning = 0u;
-	int sock;
+	int listen_sock;
+	int client_sock = -1;
+	int reuse_address = 1;
 	int ret;
 
 	gse_control_init(&control);
@@ -401,14 +499,11 @@ int main(void)
 
 	ret = init_outputs();
 	if (ret < 0) {
-		/* A PWM/GPIO fault must inhibit actuation, but should not take
-		 * down Ethernet diagnostics. Keep the socket alive so PING answers
-		 * and commands receive an explicit rejected ACK.
-		 */
+		/* Keep TCP diagnostics available, but inhibit all actuation. */
 		output_fault = true;
 		force_ignition_off();
 		LOG_ERR("Output initialization failed: %d; actuation disabled, "
-			"Ethernet diagnostics remain available", ret);
+			"TCP diagnostics remain available", ret);
 	}
 
 	if (zsock_inet_pton(AF_INET, CONFIG_NET_CONFIG_PEER_IPV4_ADDR,
@@ -436,26 +531,36 @@ int main(void)
 		LOG_WRN("Telemetry UART is not ready; telemetry is disabled");
 	}
 
-	sock = zsock_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-	if (sock < 0) {
-		LOG_ERR("UDP socket creation failed: %d", sock);
+	listen_sock = zsock_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (listen_sock < 0) {
+		LOG_ERR("TCP socket creation failed: %d", errno);
 		while (1) {
 			k_sleep(K_MSEC(1000));
 		}
 	}
-	if (zsock_bind(sock, (struct sockaddr *)&local_address,
+	(void)zsock_setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR,
+			      &reuse_address, sizeof(reuse_address));
+	if (zsock_bind(listen_sock, (struct sockaddr *)&local_address,
 		       sizeof(local_address)) < 0) {
-		LOG_ERR("UDP bind on port %d failed: %d", CONFIG_GSE_UDP_PORT,
+		LOG_ERR("TCP bind on port %d failed: %d", CONFIG_GSE_TCP_PORT,
 			errno);
-		zsock_close(sock);
+		zsock_close(listen_sock);
+		while (1) {
+			k_sleep(K_MSEC(1000));
+		}
+	}
+	if (zsock_listen(listen_sock, 1) < 0) {
+		LOG_ERR("TCP listen on port %d failed: %d", CONFIG_GSE_TCP_PORT,
+			errno);
+		zsock_close(listen_sock);
 		while (1) {
 			k_sleep(K_MSEC(1000));
 		}
 	}
 
 	LOG_INF("GSE Nucleo-H753ZI Ethernet actuator ready");
-	LOG_INF("UDP port %d; commands accepted only from %s",
-		CONFIG_GSE_UDP_PORT, CONFIG_NET_CONFIG_PEER_IPV4_ADDR);
+	LOG_INF("TCP port %d; clients accepted only from %s",
+		CONFIG_GSE_TCP_PORT, CONFIG_NET_CONFIG_PEER_IPV4_ADDR);
 	LOG_INF("FILL PA8/TIM1CH1, SRV PB1/TIM3CH4, IGN PB2 active-HIGH");
 	LOG_INF("TEST WITH IGNITION DISCONNECTED FIRST");
 
@@ -465,16 +570,13 @@ int main(void)
 		gse_control_tick(&control, now_ms);
 		apply_outputs();
 		poll_telemetry_uart();
-		maybe_send_telemetry(sock, now_ms);
+		maybe_send_telemetry(client_sock, now_ms);
 
 		if ((uint32_t)(now_ms - last_network_check) >=
 		    NETWORK_CHECK_INTERVAL_MS) {
 			char address[40];
-			/* Re-fetch the default interface each check: the pointer
-			 * captured at startup can be NULL or stale if the Ethernet
-			 * driver comes up after main() starts.
-			 */
 			bool ready = network_has_ipv4(net_if_get_default(), address);
+
 			if (ready && !network_ready) {
 				LOG_INF("Ethernet link/IP ready: %s", address);
 				network_ready = true;
@@ -487,17 +589,10 @@ int main(void)
 		if (!network_ready &&
 		    (uint32_t)(now_ms - last_network_warning) >= 5000u) {
 			LOG_WRN("Default network interface is down or has no IPv4; "
-				"UDP socket is still being serviced");
+				"TCP listener is still being serviced");
 			last_network_warning = now_ms;
 		}
 
-		/* Always service the bound socket. A default-interface readiness
-		 * probe is diagnostic only; making it a receive gate can suppress
-		 * PONG/ACKs if Zephyr's default interface is not the Ethernet NIC.
-		 * The network stack itself decides whether a reply can be routed.
-		 * output_fault rejects actuation in handle_command(), but must not
-		 * prevent PING or rejected ACKs from being serviced.
-		 */
-		process_udp(sock);
+		process_tcp(listen_sock, &client_sock);
 	}
 }

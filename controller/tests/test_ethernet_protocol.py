@@ -17,6 +17,7 @@ from ethernet_protocol import (
     TELEMETRY_MAGIC,
     TELEMETRY_WIRE_SIZE,
     ProtocolError,
+    ResponseStreamDecoder,
     crc16_ccitt_false,
     decode_ack,
     decode_command,
@@ -89,6 +90,14 @@ class EthernetProtocolTests(unittest.TestCase):
     def test_pong_decode(self):
         self.assertEqual(decode_response(b"PONG\n"), "PONG")
         self.assertIsNone(decode_response(b"PONG extra"))
+
+    def test_tcp_stream_decoder_handles_fragmented_and_coalesced_frames(self):
+        decoder = ResponseStreamDecoder()
+        ack_body = struct.pack("<IIBB", ACK_MAGIC, 7, CMD_SV0_ON, 1)
+        ack = ack_body + struct.pack("<H", crc16_ccitt_false(ack_body))
+        self.assertEqual(decoder.feed(b"PO"), [])
+        self.assertEqual(decoder.feed(b"NG\n" + ack[:5]), ["PONG"])
+        self.assertEqual(decoder.feed(ack[5:]), ["ACK 7 11 1"])
 
 
 if __name__ == "__main__":

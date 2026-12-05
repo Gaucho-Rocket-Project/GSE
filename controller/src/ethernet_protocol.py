@@ -1,9 +1,8 @@
-"""Binary UDP protocol shared by the desktop and Nucleo Ethernet firmware.
+"""Binary command protocol shared by the desktop and Nucleo Ethernet firmware.
 
 The packet bytes, command numbers and CRC are identical to the ESP-NOW link in
-``ground/ground.ino`` / ``vehicle/vehicle.ino``.  Only the transport changes:
-the laptop sends command datagrams directly to the Nucleo and receives ACK and
-telemetry datagrams on the same socket.
+``ground/ground.ino`` / ``vehicle/vehicle.ino``. Ethernet uses TCP; binary
+messages retain their fixed wire sizes and PING/PONG use newline framing.
 """
 
 from __future__ import annotations
@@ -115,11 +114,11 @@ def encode_command(
     fill_target_us: int = DEFAULT_OPEN_US,
     srv_target_us: int = DEFAULT_OPEN_US,
 ) -> bytes:
-    """Translate the existing ground-serial command line into a UDP datagram.
+    """Translate an existing ground-serial command line into TCP bytes.
 
-    ``PING`` is transport-level and is returned as ASCII so the caller can send
-    it without constructing a packet.  All other commands use the exact binary
-    ESP-NOW command packet.
+    ``PING`` is transport-level ASCII terminated by newline. All other commands
+    use the exact binary ESP-NOW command packet, whose wire size frames it on
+    the TCP stream.
     """
     if not isinstance(line, str):
         raise ProtocolError("command must be text")
@@ -230,7 +229,7 @@ def decode_telemetry(data: bytes) -> str | None:
 
 
 def decode_response(data: bytes) -> str | None:
-    """Decode a Nucleo response into the existing desktop line protocol."""
+    """Decode one complete Nucleo response into the desktop line protocol."""
     if data in (b"PONG", b"PONG\n", b"PONG\r\n"):
         return "PONG"
     if len(data) == ACK_WIRE_SIZE:
@@ -238,3 +237,71 @@ def decode_response(data: bytes) -> str | None:
     if len(data) == TELEMETRY_WIRE_SIZE:
         return decode_telemetry(data)
     return None
+
+
+class ResponseStreamDecoder:
+    """Frame arbitrary TCP chunks into PONG lines, ACK1, and TLM1 packets."""
+
+    _MAGICS = (b"PONG", b"ACK1", b"TLM1")
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+
+    def reset(self) -> None:
+        self._buffer.clear()
+
+    def feed(self, chunk: bytes) -> list[str]:
+        self._buffer.extend(chunk)
+        decoded: list[str] = []
+        while self._buffer:
+            if self._buffer.startswith(b"PONG"):
+                end = self._buffer.find(b"\n")
+                if end < 0:
+                    if len(self._buffer) <= 6:
+                        break
+                    del self._buffer[0]
+                    continue
+                packet = bytes(self._buffer[: end + 1])
+                del self._buffer[: end + 1]
+                line = decode_response(packet)
+                if line is not None:
+                    decoded.append(line)
+                continue
+
+            if self._buffer.startswith(b"ACK1"):
+                size = ACK_WIRE_SIZE
+            elif self._buffer.startswith(b"TLM1"):
+                size = TELEMETRY_WIRE_SIZE
+            else:
+                # A TCP read can split a magic across chunks. Keep a suffix
+                # that could become a magic; otherwise discard garbage until
+                # the next recognizable frame.
+                if any(magic.startswith(self._buffer) for magic in self._MAGICS):
+                    break
+                next_marker = min(
+                    (idx for magic in self._MAGICS
+                     if (idx := self._buffer.find(magic, 1)) >= 0),
+                    default=-1,
+                )
+                if next_marker >= 0:
+                    del self._buffer[:next_marker]
+                    continue
+                keep = 0
+                for size_candidate in range(1, min(len(self._buffer), 5)):
+                    suffix = bytes(self._buffer[-size_candidate:])
+                    if any(magic.startswith(suffix) for magic in self._MAGICS):
+                        keep = size_candidate
+                if keep:
+                    del self._buffer[:-keep]
+                else:
+                    self._buffer.clear()
+                break
+
+            if len(self._buffer) < size:
+                break
+            packet = bytes(self._buffer[:size])
+            del self._buffer[:size]
+            line = decode_response(packet)
+            if line is not None:
+                decoded.append(line)
+        return decoded

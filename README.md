@@ -8,7 +8,7 @@ supported:
 telemetry source -- UART2 --> vehicle ESP32 <-- ESP-NOW --> ground ESP32 <-- USB --> desktop
                            GPIO16 RX / 17 TX              GPIO18 / 5 / 32 outputs on vehicle
 
-telemetry source -- UART2 --> Nucleo-H753ZI <-- Ethernet/UDP --> laptop
+telemetry source -- UART2 --> Nucleo-H753ZI <-- Ethernet/TCP --> laptop
                            PD6 RX / PD5 TX    PA8 / PB1 / PB2 outputs
 ```
 
@@ -21,12 +21,12 @@ The Nucleo path is not an Arduino sketch. It uses the same commands, ACKs,
 interlocks, TEST/LIVE behavior and telemetry storage as the ESP32 path.
 
 **Safety:** These are starting points, not flight-qualified controls. Do not
-rely on software, MAC/IP filtering, CRC, ESP-NOW, or UDP as a safety interlock.
+rely on software, MAC/IP filtering, CRC, ESP-NOW, or TCP as a safety interlock.
 Use a physical arming switch, series ignition interlock and an output pulldown
 appropriate to your driver. Test with the igniter disconnected and servo horns
 detached. The desktop displays optimistic commanded state, not verified output
 position; rejected or lost commands can leave it out of sync with the vehicle.
-A successful serial write, radio send, or UDP write is not proof of actuation.
+A successful serial write, radio send, or TCP write is not proof of actuation.
 Verify behavior on hardware before use.
 
 ## Setup and wiring

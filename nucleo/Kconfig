@@ -2,12 +2,12 @@
 
 source "Kconfig.zephyr"
 
-config GSE_UDP_PORT
-	int "GSE Ethernet UDP port"
+config GSE_TCP_PORT
+	int "GSE Ethernet TCP port"
 	default 14551
 	range 1 65535
 
 config GSE_TELEMETRY_INTERVAL_MS
-	int "Minimum interval between telemetry datagrams"
+	int "Minimum interval between telemetry packets"
 	default 500
 	range 50 60000

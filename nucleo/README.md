@@ -5,9 +5,9 @@ only the two-ESP32 actuator path; the controller can still use the original
 USB/ESP-NOW path.
 
 ```text
-laptop --Ethernet/UDP/IPv4--> NUCLEO-H753ZI --PWM/GPIO--> FILL, SRV, IGN
+laptop --Ethernet/TCP/IPv4--> NUCLEO-H753ZI --PWM/GPIO--> FILL, SRV, IGN
                                              ^
-telemetry source --3.3 V UART--> USART2 --UDP--/
+telemetry source --3.3 V UART--> USART2 --TCP--/
 ```
 
 The command IDs, packet/ACK/telemetry codecs, and actuator state transitions
@@ -58,14 +58,14 @@ board revision for conflicts.
 | --- | --- |
 | Nucleo IPv4 | `192.168.10.2/24` |
 | Allowed laptop / gateway | `192.168.10.1` |
-| Nucleo UDP port | `14551` |
-| Controller laptop UDP port | `14550` |
+| Nucleo TCP server port | `14551` |
+| Controller laptop source port | Ephemeral (chosen by the OS) |
 
 Use a direct laptop-to-Nucleo cable or an isolated switch. Configure the laptop
 adapter to `192.168.10.1/24` (no default gateway needed for this direct link).
-The Nucleo accepts commands and PING only from the configured allowed laptop
-IPv4 address; its UDP replies go to the sender's address and port. UDP/CRC/IP
-filtering is **not authentication or a safety interlock**.
+The Nucleo accepts one TCP client at a time and only from the configured
+allowed laptop IPv4 address. PING/PONG, ACK, and telemetry share that connection.
+TCP/CRC/IP filtering is **not authentication or a safety interlock**.
 
 Static addresses are set in `prj.conf` with the Zephyr `NET_CONFIG_*`
 settings. The allowed-client constant is `CONFIG_NET_CONFIG_PEER_IPV4_ADDR`.
@@ -124,24 +124,24 @@ pip install -r requirements.txt
 python src/ground_controller.py
 ```
 
-Choose **Ethernet / Nucleo H753ZI**, verify the IP/ports, and click Connect.
-The socket binds first and sends `PING`; a returned `PONG` confirms the UDP
-path. Commands are sent up to three times at 120 ms intervals with the same
-token. The Nucleo filters duplicates and re-sends the original ACK (including a
-rejected result) without re-executing the command. A missing ACK is still not
+Choose **Ethernet / Nucleo H753ZI**, verify the Nucleo IP and TCP port, and
+click Connect. The controller opens a TCP connection and sends `PING`; a
+returned `PONG` confirms the TCP path. Commands retain the existing fixed-size
+`RCK1` binary format. TCP provides reliable ordered delivery, so the controller
+writes each command once; the Nucleo retains same-token duplicate protection
+for explicitly repeated wire commands. A missing ACK is still not
 proof of no actuation.
 
 The same UI keeps TEST pulses, LIVE countdowns, button gating, ALL OFF and
 CSV telemetry storage. Disconnecting, switching links, or closing the controller
-queues ALL OFF and allows its three same-token attempts before closing the
-socket. USB-serial mode remains available for the original ESP32 pair.
+queues ALL OFF and flushes the TCP write before closing the connection. USB-serial mode remains available for the original ESP32 pair.
 
 ## Telemetry
 
 Connect a 3.3 V TTL telemetry source TX to Nucleo PD6 (USART2 RX). The firmware
 keeps the latest complete printable-ASCII line (1–200 bytes, CRLF accepted),
-samples it at most every 500 ms, and sends a best-effort 215-byte `TLM1` UDP
-datagram to the laptop after a successful command or PING establishes the
+samples it at most every 500 ms, and sends a best-effort 215-byte `TLM1`
+frame to the laptop over the active TCP connection after PING establishes the
 client. There is no retry or onboard storage. The controller turns it into
 the existing `TLM <sequence> <uptime_ms> <payload>` line and appends the same
 CSV format as the ESP32 path. Set `GSE_DATA_DIR` to override output location.
@@ -156,13 +156,13 @@ python3 -m unittest discover -s controller/tests -v
 The C tests cover CRC known vectors, Python/C command-byte parity, codec
 round-trips, interlocks, pulse timing (including uptime wrap), and duplicate
 tokens with preserved accepted/rejected results. Python tests cover the codec
-and, when Qt native libraries are installed, loopback UDP
-retransmission/dispatch and the final ALL OFF retry flush.
+and, when Qt native libraries are installed, loopback TCP
+framing/dispatch and the final ALL OFF flush.
 
 ## Bench validation order
 
 1. Confirm fuse/jumper/power configuration and console boot with outputs
-   disconnected. Verify Ethernet link and `PING`/`PONG`.
+   disconnected. Verify Ethernet link and TCP `PING`/`PONG`.
 2. Measure 50 Hz PWM and 2500 µs home on PA8/PB1 with an oscilloscope or servo
    analyzer. Verify pulse limits with horns detached.
 3. Measure PB2 LOW at boot, during FILL/SRV operations, IGN ARM, ALL OFF and
@@ -170,7 +170,7 @@ retransmission/dispatch and the final ALL OFF retry flush.
 4. Verify all TEST commands and ACK rejections, including duplicate tokens,
    SRV/IGN blocked with FILL open, FILL blocked with SRV/IGN, IGN countdown,
    and IGN ON opening SRV and ignition atomically.
-5. Feed printable ASCII/CRLF telemetry and confirm UDP/CSV logging. Test
+5. Feed printable ASCII/CRLF telemetry and confirm TCP/CSV logging. Test
    overlong, non-printable, partial and idle lines.
 6. Test cable loss, reboot and power recovery. Outputs are initialized safe,
    but a live ignition latch remains on until explicitly cleared or power is

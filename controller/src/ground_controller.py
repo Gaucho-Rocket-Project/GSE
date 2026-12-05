@@ -2,7 +2,7 @@
 """Native Qt controller for the GSE servo / ignition links.
 
 The same UI supports the original USB -> ground ESP32 -> ESP-NOW -> vehicle
-ESP32 path and a direct Ethernet/UDP -> Nucleo-H753ZI path. The actuator
+ESP32 path and a direct Ethernet/TCP -> Nucleo-H753ZI path. The actuator
 firmware owns the firmware-side interlocks; this application adds the
 operator-facing TEST and LIVE modes, countdowns and disabled buttons.
 
@@ -162,16 +162,11 @@ class MainWindow(QWidget):
         self.nucleo_ip_edit = QLineEdit("192.168.10.2")
         self.nucleo_ip_edit.setMaximumWidth(150)
         network.addWidget(self.nucleo_ip_edit)
-        network.addWidget(QLabel("UDP port"))
+        network.addWidget(QLabel("TCP port"))
         self.nucleo_port_spin = QSpinBox()
         self.nucleo_port_spin.setRange(1, 65535)
         self.nucleo_port_spin.setValue(14551)
         network.addWidget(self.nucleo_port_spin)
-        network.addWidget(QLabel("Laptop port"))
-        self.local_port_spin = QSpinBox()
-        self.local_port_spin.setRange(0, 65535)
-        self.local_port_spin.setValue(14550)
-        network.addWidget(self.local_port_spin)
         network.addStretch()
         self.ethernet_panel.hide()
         root.addWidget(self.ethernet_panel)
@@ -361,7 +356,6 @@ class MainWindow(QWidget):
             return self.ethernet.open(
                 self.nucleo_ip_edit.text().strip(),
                 self.nucleo_port_spin.value(),
-                self.local_port_spin.value(),
             )
         port = self.port_combo.currentData()
         if not port:
@@ -404,7 +398,6 @@ class MainWindow(QWidget):
         for widget in (
             self.nucleo_ip_edit,
             self.nucleo_port_spin,
-            self.local_port_spin,
         ):
             widget.setEnabled(not connected)
         self.connect_button.setEnabled(not connected)
@@ -439,7 +432,7 @@ class MainWindow(QWidget):
             return
         if self.interface == "ethernet":
             self.log(
-                f"Ethernet bound on laptop UDP {self.local_port_spin.value()} -> "
+                f"TCP connected to "
                 f"{self.nucleo_ip_edit.text().strip()}:{self.nucleo_port_spin.value()}"
             )
             self.send("PING")
@@ -503,6 +496,8 @@ class MainWindow(QWidget):
     def on_ethernet_error(self, message: str) -> None:
         self.log(f"Ethernet error: {message}")
         self.flash_status("ETHERNET ERROR", "#e74c3c")
+        self.update_interface_visibility()
+        self.update_view()
 
     def parse_line(self, line: str) -> None:
         if not line:
