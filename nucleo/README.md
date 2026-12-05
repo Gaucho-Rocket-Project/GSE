@@ -33,7 +33,7 @@ pulldown/physical arming interlock. Servos need a separate adequately rated
 verify signal-level compatibility.
 
 The PA8/PB1/PD5/PD6 assignments are provisional because they were not verified
-against a physical MB1364 board in this environment. Their Zephyr v4.1.0
+against a physical MB1364 board in this environment. Their Zephyr v4.4.0
 pinctrl symbols were verified. PA2 and PB13 are shared with Arduino connector
 functions and are used by Ethernet; check the ST user manual UM2407 and your
 board revision for conflicts.
@@ -58,11 +58,12 @@ settings. The allowed-client constant is `CONFIG_NET_CONFIG_PEER_IPV4_ADDR`.
 If addresses change, update both the firmware and controller together and
 rebuild/reflash. There is no DHCP in this design.
 
-## Build with Zephyr 4.1.0
+## Build with Zephyr 4.4.0 / SDK 1.0.1
 
-Prerequisites: Linux/macOS, Python 3.10+, Git, CMake 3.20+, Ninja, a Zephyr SDK
-or GNU Arm Embedded toolchain with `arm-none-eabi-gcc`, and `dtc` 1.4.6+.
-Zephyr v4.1.0 is pinned in `west.yml`.
+Prerequisites: Linux/macOS, Python 3.10+, Git, CMake 3.20+, Ninja, Zephyr SDK
+1.0.1 (or a GNU Arm Embedded toolchain with `arm-none-eabi-gcc`), and
+`dtc` 1.4.6+. Zephyr v4.4.0 is pinned in `west.yml`; its `SDK_VERSION` is
+1.0.1, so the installed `zephyr-sdk-1.0.1` is accepted by CMake.
 
 From the repository root:
 
@@ -94,13 +95,11 @@ or an `.ino` build for this firmware.
 A known-good build should report no Kconfig warnings and must include the
 STM32H7 Ethernet DMA sections. With H7 DMA buffers in SRAM2/SRAM3, the linker
 map should place `.eth_stm32_desc` and `.eth_stm32_buf` in those regions, not
-DTCM. The validation build in this environment reached the ELF/HEX link stage;
-its DMA symbols are at `0x30040000` (SRAM3), not DTCM. However, the normal ARM
-GCC/Zephyr SDK could not be downloaded, so this image was built with a temporary
-LLVM/Zig validation wrapper rather than the documented release toolchain.
-Treat it as compile/link evidence only: it has **not** been flashed or
-hardware-validated, and it should not replace a normal SDK build for flight or
-bench use.
+DTCM. Earlier compile/link validation was done against Zephyr v4.1.0 with a
+temporary LLVM/Zig wrapper; after moving the pin to v4.4.0 for SDK 1.0.1,
+rebuild with the normal Zephyr SDK and re-check the DMA sections. No image
+has been flashed or hardware-validated in this environment, and the validation
+image should not replace a normal SDK build for flight or bench use.
 
 ## Run the desktop controller
 
