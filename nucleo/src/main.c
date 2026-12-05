@@ -377,7 +377,6 @@ int main(void)
 		.sin_port = htons(CONFIG_GSE_UDP_PORT),
 		.sin_addr.s_addr = htonl(INADDR_ANY),
 	};
-	struct net_if *iface = net_if_get_default();
 	bool network_ready = false;
 	uint32_t last_network_check = 0u;
 	int sock;
@@ -453,7 +452,11 @@ int main(void)
 		if ((uint32_t)(now_ms - last_network_check) >=
 		    NETWORK_CHECK_INTERVAL_MS) {
 			char address[40];
-			bool ready = network_has_ipv4(iface, address);
+			/* Re-fetch the default interface each check: the pointer
+			 * captured at startup can be NULL or stale if the Ethernet
+			 * driver comes up after main() starts.
+			 */
+			bool ready = network_has_ipv4(net_if_get_default(), address);
 			if (ready && !network_ready) {
 				LOG_INF("Ethernet link/IP ready: %s", address);
 				network_ready = true;
@@ -464,7 +467,12 @@ int main(void)
 			last_network_check = now_ms;
 		}
 
-		if (network_ready && !output_fault) {
+		/* Keep processing UDP even when output_fault is latched so PING
+		 * still answers and commands get a rejected ACK, matching the
+		 * ESP32 vehicle which always ACKs. handle_command() rejects
+		 * actuation while faulted and ignition stays off.
+		 */
+		if (network_ready) {
 			process_udp(sock);
 		} else {
 			k_sleep(K_MSEC(2));
