@@ -86,7 +86,7 @@ class EthernetLinkTests(unittest.TestCase):
         self.assertTrue(all(item == commands[0] for item in commands))
 
     def test_invalid_configuration_is_rejected(self):
-        ok, _ = self.link.open("not-an-ip", 4242, 0)
+        ok, _ = self.link.open("not-an-ip", 14551, 0)
         self.assertFalse(ok)
         self.assertFalse(self.link.is_open())
         ok, _ = self.link.open("127.0.0.1", 0, 0)

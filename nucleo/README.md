@@ -42,13 +42,13 @@ board revision for conflicts.
 
 | Setting | Default |
 | --- | --- |
-| Nucleo IPv4 | `192.168.50.11/24` |
-| Allowed laptop / gateway | `192.168.50.10` |
-| Nucleo UDP port | `4242` |
-| Controller laptop UDP port | `55000` |
+| Nucleo IPv4 | `192.168.10.2/24` |
+| Allowed laptop / gateway | `192.168.10.1` |
+| Nucleo UDP port | `14551` |
+| Controller laptop UDP port | `14550` |
 
 Use a direct laptop-to-Nucleo cable or an isolated switch. Configure the laptop
-adapter to `192.168.50.10/24` (no default gateway needed for this direct link).
+adapter to `192.168.10.1/24` (no default gateway needed for this direct link).
 The Nucleo accepts commands and PING only from the configured allowed laptop
 IPv4 address; its UDP replies go to the sender's address and port. UDP/CRC/IP
 filtering is **not authentication or a safety interlock**.

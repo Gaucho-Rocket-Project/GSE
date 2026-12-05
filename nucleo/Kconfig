@@ -4,7 +4,7 @@ source "Kconfig.zephyr"
 
 config GSE_UDP_PORT
 	int "GSE Ethernet UDP port"
-	default 4242
+	default 14551
 	range 1 65535
 
 config GSE_TELEMETRY_INTERVAL_MS

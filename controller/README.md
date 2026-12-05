@@ -33,7 +33,7 @@ protocol, LIVE-state, and telemetry tests still run.
 1. For ESP-NOW, connect ground over USB, refresh ports, select it and connect.
    `PING` / `PONG` checks the USB bridge, not the vehicle radio or output state.
    For Nucleo, select **Ethernet / Nucleo H753ZI**, verify the Nucleo IP
-   (`192.168.50.11`), Nucleo UDP port (`4242`), and laptop UDP port (`55000`),
+   (`192.168.10.2`), Nucleo UDP port (`14551`), and laptop UDP port (`14550`),
    then connect. Configure the laptop adapter as described in the Nucleo
    README. Ethernet `PONG` confirms the laptop-to-Nucleo UDP path; command ACKs
    appear in the link log.
