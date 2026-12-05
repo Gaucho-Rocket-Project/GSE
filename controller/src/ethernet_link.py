@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from PySide6.QtCore import QByteArray, QCoreApplication, QElapsedTimer, QHostAddress, QObject, QThread, QTimer, Signal
-from PySide6.QtNetwork import QUdpSocket
+from PySide6.QtCore import QByteArray, QCoreApplication, QElapsedTimer, QObject, QThread, QTimer, Signal
+from PySide6.QtNetwork import QHostAddress, QUdpSocket
 
 from ethernet_protocol import ProtocolError, decode_response, encode_command
 
