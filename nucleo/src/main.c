@@ -207,10 +207,16 @@ static bool network_has_ipv4(struct net_if *iface, char address[40])
 static void handle_ping(int sock, const struct sockaddr_in *source)
 {
 	static const char pong[] = "PONG\n";
+	int sent;
 
+	LOG_INF("PING from allowed laptop %s:%u", CONFIG_NET_CONFIG_PEER_IPV4_ADDR,
+		ntohs(source->sin_port));
 	client_address = *source;
 	client_valid = true;
-	(void)udp_send(sock, pong, sizeof(pong) - 1u, source);
+	sent = udp_send(sock, pong, sizeof(pong) - 1u, source);
+	if (sent != (int)(sizeof(pong) - 1u)) {
+		LOG_ERR("PONG send failed: %d", sent);
+	}
 }
 
 static void handle_command(int sock, const uint8_t *data, size_t length,
@@ -302,6 +308,13 @@ static void process_udp(int sock)
 		return;
 	}
 	if (source.sin_addr.s_addr != allowed_client.s_addr) {
+		char source_ip[40] = "unknown";
+
+		(void)net_addr_ntop(AF_INET, &source.sin_addr, source_ip,
+				    sizeof(source_ip));
+		LOG_WRN("Ignoring UDP from %s:%u; allowed laptop IP is %s",
+			 source_ip, ntohs(source.sin_port),
+			 CONFIG_NET_CONFIG_PEER_IPV4_ADDR);
 		return;
 	}
 
@@ -379,6 +392,7 @@ int main(void)
 	};
 	bool network_ready = false;
 	uint32_t last_network_check = 0u;
+	uint32_t last_network_warning = 0u;
 	int sock;
 	int ret;
 
@@ -387,10 +401,14 @@ int main(void)
 
 	ret = init_outputs();
 	if (ret < 0) {
-		LOG_ERR("Output initialization failed: %d; ignition remains OFF", ret);
-		while (1) {
-			k_sleep(K_MSEC(1000));
-		}
+		/* A PWM/GPIO fault must inhibit actuation, but should not take
+		 * down Ethernet diagnostics. Keep the socket alive so PING answers
+		 * and commands receive an explicit rejected ACK.
+		 */
+		output_fault = true;
+		force_ignition_off();
+		LOG_ERR("Output initialization failed: %d; actuation disabled, "
+			"Ethernet diagnostics remain available", ret);
 	}
 
 	if (zsock_inet_pton(AF_INET, CONFIG_NET_CONFIG_PEER_IPV4_ADDR,
@@ -466,16 +484,20 @@ int main(void)
 			}
 			last_network_check = now_ms;
 		}
-
-		/* Keep processing UDP even when output_fault is latched so PING
-		 * still answers and commands get a rejected ACK, matching the
-		 * ESP32 vehicle which always ACKs. handle_command() rejects
-		 * actuation while faulted and ignition stays off.
-		 */
-		if (network_ready) {
-			process_udp(sock);
-		} else {
-			k_sleep(K_MSEC(2));
+		if (!network_ready &&
+		    (uint32_t)(now_ms - last_network_warning) >= 5000u) {
+			LOG_WRN("Default network interface is down or has no IPv4; "
+				"UDP socket is still being serviced");
+			last_network_warning = now_ms;
 		}
+
+		/* Always service the bound socket. A default-interface readiness
+		 * probe is diagnostic only; making it a receive gate can suppress
+		 * PONG/ACKs if Zephyr's default interface is not the Ethernet NIC.
+		 * The network stack itself decides whether a reply can be routed.
+		 * output_fault rejects actuation in handle_command(), but must not
+		 * prevent PING or rejected ACKs from being serviced.
+		 */
+		process_udp(sock);
 	}
 }
