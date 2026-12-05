@@ -10,9 +10,23 @@ laptop --Ethernet/UDP/IPv4--> NUCLEO-H753ZI --PWM/GPIO--> FILL, SRV, IGN
 telemetry source --3.3 V UART--> USART2 --UDP--/
 ```
 
-The wire commands, ACKs, TEST/LIVE behavior, duplicate-token handling,
-interlocks and telemetry payload match `ground/ground.ino` and
-`vehicle/vehicle.ino`.
+The command IDs, packet/ACK/telemetry codecs, and actuator state transitions
+are parity-checked against `ground/ground.ino` and `vehicle/vehicle.ino`.
+Both control implementations use the same TEST/LIVE command sets, pulse bounds
+and durations, interlocks, ignition sequence, timed phases, and ALL OFF
+behavior. The Ethernet transport intentionally differs in duplicate handling:
+it retries with one token and replays the original ACK (64 cached results);
+the ESP-NOW receiver drops duplicate tokens (8 cached tokens). Both paths
+execute a given token at most once.
+
+| Behavior | ESP32 reference | Nucleo implementation |
+| --- | --- | --- |
+| TEST commands | 1–4; servo hold ≤5000 ms, IGN pulse ≤2000 ms | Same IDs and limits |
+| LIVE commands | 10–19 | Same IDs and transitions |
+| Servo outputs | 50 Hz; 500–2500 µs; 2500 µs home | Same values |
+| FILL/SRV/IGN interlocks and countdown | In `vehicle.ino` | Same checks in `src/control.c` |
+| IGN ON | Requires completed arm; atomically opens SRV | Same |
+| IGN OFF / ALL OFF | IGN OFF keeps SRV open; ALL OFF closes both servos and resets IGN | Same |
 
 ## Board wiring (provisional; verify before powering outputs)
 

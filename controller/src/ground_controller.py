@@ -139,8 +139,16 @@ class MainWindow(QWidget):
         top.addWidget(self.refresh_button)
 
         self.connect_button = QPushButton("Connect")
-        self.connect_button.clicked.connect(self.toggle_link)
+        self.connect_button.clicked.connect(self.connect_link)
         top.addWidget(self.connect_button)
+
+        self.disconnect_button = QPushButton("Disconnect")
+        self.disconnect_button.clicked.connect(self.disconnect_link)
+        top.addWidget(self.disconnect_button)
+
+        self.reconnect_button = QPushButton("Reconnect")
+        self.reconnect_button.clicked.connect(self.reconnect_link)
+        top.addWidget(self.reconnect_button)
 
         self.status_label = QLabel("Disconnected")
         self.status_label.setMinimumWidth(220)
@@ -373,16 +381,13 @@ class MainWindow(QWidget):
         selected = self.link_combo.currentData()
         if selected == self.interface:
             return
-        # Fail safe: request ALL OFF and give the active transport time to
-        # flush it before switching interfaces or dropping the socket.
+        # Fail safe: request ALL OFF and flush the current transport before
+        # switching interfaces or dropping the socket.
         if self.is_connected():
-            self.send("ALL_OFF")
-            if self.interface == "ethernet":
-                self.ethernet.flush()
-            else:
-                self.serial.waitForBytesWritten(100)
-        self.close_active_link()
-        self.rx_buffer = ""
+            self.disconnect_link()
+        else:
+            self.close_active_link()
+            self.rx_buffer = ""
         self.interface = selected
         self.log(f"Link interface: {self.link_combo.currentText()}")
         self.flash_status("Disconnected", "#95a5a6")
@@ -395,12 +400,16 @@ class MainWindow(QWidget):
         self.port_combo.setVisible(not ethernet)
         self.refresh_button.setVisible(not ethernet)
         self.ethernet_panel.setVisible(ethernet)
+        connected = self.is_connected()
         for widget in (
             self.nucleo_ip_edit,
             self.nucleo_port_spin,
             self.local_port_spin,
         ):
-            widget.setEnabled(not self.is_connected())
+            widget.setEnabled(not connected)
+        self.connect_button.setEnabled(not connected)
+        self.disconnect_button.setEnabled(connected)
+        self.reconnect_button.setEnabled(True)
         if ethernet:
             self.fill_output_label.setText("FILL  servo0 / PA8 (TIM1 CH1)")
             self.srv_label.setText("SRV  servo1 / PB1 (TIM3 CH4)")
@@ -413,19 +422,16 @@ class MainWindow(QWidget):
             self.ign_note_label.setText("IGN (GPIO32)")
 
     def toggle_link(self) -> None:
+        """Compatibility handler for callers that still use the old toggle."""
         if self.is_connected():
-            self.send("ALL_OFF")
-            if self.interface == "ethernet":
-                self.ethernet.flush()
-            else:
-                self.serial.waitForBytesWritten(100)
-            self.close_active_link()
-            self.log(f"{self.interface} link closed")
-            self.flash_status("Disconnected", "#95a5a6")
-            self.update_interface_visibility()
-            self.update_view()
-            return
+            self.disconnect_link()
+        else:
+            self.connect_link()
 
+    def connect_link(self) -> None:
+        if self.is_connected():
+            self.log(f"{self.interface} link is already connected")
+            return
         ok, error = self.open_active_link()
         if not ok:
             self.log(f"Could not open {self.interface} link: {error}")
@@ -436,12 +442,39 @@ class MainWindow(QWidget):
                 f"Ethernet bound on laptop UDP {self.local_port_spin.value()} -> "
                 f"{self.nucleo_ip_edit.text().strip()}:{self.nucleo_port_spin.value()}"
             )
+            self.send("PING")
         else:
             self.log(f"Connected {self.serial.portName()} @ {BAUD}")
             self.send("PING")
         self.flash_status("Connected", "#2ecc71")
         self.update_interface_visibility()
         self.update_view()
+
+    def disconnect_link(self) -> None:
+        if self.is_connected():
+            # Reset local state and best-effort safe shutdown before releasing
+            # the transport, so a reconnect starts from known UI state.
+            self.state.all_off()
+            self.flush_state_events()
+            self.send("ALL_OFF")
+            if self.interface == "ethernet":
+                self.ethernet.flush()
+            else:
+                self.serial.waitForBytesWritten(100)
+            self.close_active_link()
+            self.log(f"{self.interface} link disconnected")
+        else:
+            self.log(f"{self.interface} link already disconnected")
+        self.rx_buffer = ""
+        self.flash_status("Disconnected", "#95a5a6")
+        self.update_interface_visibility()
+        self.update_view()
+
+    def reconnect_link(self) -> None:
+        was_connected = self.is_connected()
+        if was_connected:
+            self.disconnect_link()
+        self.connect_link()
 
     def send(self, command: str) -> bool:
         if not self.is_connected():

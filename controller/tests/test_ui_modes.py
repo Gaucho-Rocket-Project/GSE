@@ -50,6 +50,45 @@ class ModeControlsTests(unittest.TestCase):
         self.assertTrue(window.btn_ign_on.isEnabled())
         window.close()
 
+    def test_disconnect_and_reconnect_controls(self):
+        window = MainWindow()
+        sent = []
+        connected = [False]
+
+        class FakeSerial:
+            def isOpen(self):
+                return connected[0]
+            def waitForBytesWritten(self, _timeout):
+                return True
+            def portName(self):
+                return "TEST"
+            def close(self):
+                connected[0] = False
+
+        window.serial = FakeSerial()
+        window.send = lambda command: sent.append(command) or True
+        window.open_active_link = lambda: (connected.__setitem__(0, True) or True, "")
+
+        window.update_interface_visibility()
+        self.assertTrue(window.connect_button.isEnabled())
+        self.assertFalse(window.disconnect_button.isEnabled())
+
+        window.connect_link()
+        self.assertTrue(window.disconnect_button.isEnabled())
+        self.assertFalse(window.connect_button.isEnabled())
+        self.assertEqual(sent, ["PING"])
+
+        window.disconnect_button.click()
+        self.assertFalse(connected[0])
+        self.assertTrue(window.connect_button.isEnabled())
+        self.assertFalse(window.disconnect_button.isEnabled())
+        self.assertEqual(sent, ["PING", "ALL_OFF"])
+
+        window.reconnect_button.click()
+        self.assertTrue(connected[0])
+        self.assertEqual(sent[-1], "PING")
+        window.close()
+
     def test_srv_and_combined_controls_are_test_only(self):
         window = MainWindow()
         sent = []
